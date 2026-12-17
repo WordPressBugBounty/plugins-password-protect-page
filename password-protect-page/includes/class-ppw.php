@@ -375,6 +375,7 @@ class Password_Protect_Page {
 		/* Protected post for site search or rest api search */
 		$this->loader->add_filter( 'rest_post_query', $plugin_admin, 'exclude_protected_posts_from_api', 10, 2 );
 		$this->loader->add_filter( 'rest_pre_dispatch', $plugin_admin, 'ppwp_restrict_rest_api_id', 10, 3 );
+		$this->loader->add_filter( 'rest_' . PPW_Content_Protection::POST_TYPE . '_query', $plugin_admin, 'restrict_ppwp_section_rest_query', 10, 2 );
 		$this->loader->add_filter( 'pre_get_posts', $plugin_admin, 'ppwp_exclude_protected_items_from_qry', 10,);
 
 		$this->loader->add_filter( 'ppw_content_shortcode_source', $plugin_admin, 'handle_content_shortcode_for_multiple_pages', 11, 3 );

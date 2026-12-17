@@ -1294,19 +1294,34 @@ class PPW_Admin {
 		// Partial Content Protection sections are only password-checked in the [ppwp section=""] shortcode,
 		// so their REST routes must not expose content to users who cannot edit sections.
 		// OPTIONS requests only describe the route schema (no content), so they are left to core as before.
-		if ( 'OPTIONS' !== $request->get_method() && $this->is_ppwp_section_rest_route( $request->get_route() ) ) {
-			$section_post_type = get_post_type_object( PPW_Content_Protection::POST_TYPE );
-			$edit_capability   = $section_post_type ? $section_post_type->cap->edit_posts : 'edit_posts';
+		$section_id = 'OPTIONS' !== $request->get_method() ? $this->parse_ppwp_section_rest_route( $request->get_route() ) : null;
+
+		if ( null !== $section_id ) {
+			if ( $section_id > 0 ) {
+				// Single section (and its /revisions, /autosaves sub-routes): the user must be able to edit
+				// this specific section, or be its author. The generic edit_posts capability is held by
+				// Contributors and Authors, who must not read sections created by other users.
+				$section            = get_post( $section_id );
+				$current_user_id    = get_current_user_id();
+				$is_section_author  = $section && $current_user_id && (int) $section->post_author === $current_user_id;
+				$can_access_default = $is_section_author || current_user_can( 'edit_post', $section_id );
+			} else {
+				// Collection route. Users without edit_others_posts only see their own sections,
+				// enforced by restrict_ppwp_section_rest_query().
+				$section_post_type  = get_post_type_object( PPW_Content_Protection::POST_TYPE );
+				$can_access_default = current_user_can( $section_post_type->cap->edit_posts );
+			}
 
 			/**
 			 * Filters whether the current user may read Partial Content Protection sections via the REST API.
 			 *
 			 * @since 1.9.29
 			 *
-			 * @param bool            $can_access Whether access is allowed. Default: the user can edit sections.
+			 * @param bool            $can_access Whether access is allowed. Default: for a single section the user
+			 *                                    can edit that section; for the collection the user can edit posts.
 			 * @param WP_REST_Request $request    Current REST request.
 			 */
-			$can_access = (bool) apply_filters( 'ppwp_can_access_rest_section', current_user_can( $edit_capability ), $request );
+			$can_access = (bool) apply_filters( 'ppwp_can_access_rest_section', $can_access_default, $request );
 
 			if ( ! $can_access ) {
 				return new WP_Error(
@@ -1317,7 +1332,17 @@ class PPW_Admin {
 			}
 		}
 
-	    if ( is_admin() || is_user_logged_in() ) {
+	    if ( is_admin() ) {
+	        return $result;
+	    }
+
+	    $is_logged_in = is_user_logged_in();
+
+	    // Contributor and above need these routes for the block editor; everyone else is checked below.
+	    $can_bypass = $is_logged_in && current_user_can( 'edit_posts' );
+	    $can_bypass = (bool) apply_filters( 'ppwp_rest_bypass_sitewide_protection', $can_bypass, $request );
+
+	    if ( $can_bypass ) {
 	        return $result;
 	    }
 		
@@ -1334,10 +1359,12 @@ class PPW_Admin {
     
 		$validate = apply_filters( 'ppwp_should_validate_rest_request', $validate, $route, $request );
 
-	    // Individual post/page check
+	    // Individual post/page check. Unchanged for logged-in users.
 	    if (
-	        preg_match( '/^\/wp\/v2\/posts\/(\d+)$/', $route, $matches ) ||
-	        preg_match( '/^\/wp\/v2\/pages\/(\d+)$/', $route, $matches )
+	        ! $is_logged_in && (
+	            preg_match( '/^\/wp\/v2\/posts\/(\d+)$/', $route, $matches ) ||
+	            preg_match( '/^\/wp\/v2\/pages\/(\d+)$/', $route, $matches )
+	        )
 	    ) {
 	        $post_id              = (int) $matches[1];
 	        $PPW_Password_Services = new PPW_Password_Services();
@@ -1394,16 +1421,17 @@ class PPW_Admin {
 	}
 
 	/**
-	 * Check whether a REST route belongs to the Partial Content Protection section post type.
+	 * Match a REST route against the Partial Content Protection section routes.
 	 *
 	 * @param string $route REST route, e.g. /wp/v2/ppwp-section/123.
 	 *
-	 * @return bool
+	 * @return int|null Null if the route is not a section route, 0 for the collection route,
+	 *                  or the section ID for a single-section route (including its /revisions and /autosaves sub-routes).
 	 */
-	private function is_ppwp_section_rest_route( $route ) {
+	private function parse_ppwp_section_rest_route( $route ) {
 		$section_post_type = get_post_type_object( PPW_Content_Protection::POST_TYPE );
 		if ( ! $section_post_type || empty( $section_post_type->show_in_rest ) ) {
-			return false;
+			return null;
 		}
 
 		$rest_namespace = ! empty( $section_post_type->rest_namespace ) ? $section_post_type->rest_namespace : 'wp/v2';
@@ -1412,7 +1440,40 @@ class PPW_Admin {
 
 		// Match the way core matches REST routes (case-insensitive, "$" also accepts a trailing newline),
 		// so every request core would serve from a section route is checked.
-		return 1 === preg_match( '@^' . preg_quote( $section_route, '@' ) . '(?:/|$)@i', (string) $route );
+		if ( ! preg_match( '@^' . preg_quote( $section_route, '@' ) . '(?:/+(\d+))?(?:/|$)@i', (string) $route, $matches ) ) {
+			return null;
+		}
+
+		return isset( $matches[1] ) ? (int) $matches[1] : 0;
+	}
+
+	/**
+	 * Limit the Partial Content Protection section REST collection to the current user's own sections
+	 * unless they can edit other users' sections (Editor and Administrator by default).
+	 *
+	 * @param array           $args    WP_Query arguments.
+	 * @param WP_REST_Request $request Current REST request.
+	 *
+	 * @return array
+	 */
+	public function restrict_ppwp_section_rest_query( $args, $request ) {
+		$section_post_type = get_post_type_object( PPW_Content_Protection::POST_TYPE );
+		$edit_others_cap   = $section_post_type ? $section_post_type->cap->edit_others_posts : 'edit_others_posts';
+
+		/**
+		 * Filters whether the current user may list sections created by other users via the REST API.
+		 *
+		 * @param bool            $can_list_all Whether all sections are listed.
+		 * @param WP_REST_Request $request      Current REST request.
+		 */
+		if ( apply_filters( 'ppwp_can_list_all_rest_sections', current_user_can( $edit_others_cap ), $request ) ) {
+			return $args;
+		}
+
+		unset( $args['author'] );
+		$args['author__in'] = array( get_current_user_id() );
+
+		return $args;
 	}
 
 	public function ppwp_exclude_protected_items_from_qry( $query ) {
